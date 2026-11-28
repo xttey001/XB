@@ -33,10 +33,10 @@ let state = {
 async function init() {
   try {
     const [notes, categories, areas, dailyStats] = await Promise.all([
-      fetch('data/notes.json?v=1795618977212').then(r => r.json()),
-      fetch('data/categories.json?v=1795618977212').then(r => r.json()),
-      fetch('data/areas.json?v=1795618977212').then(r => r.json()),
-      fetch('data/daily-stats.json?v=1795618977212').then(r => r.json()).catch(() => ({})),
+      fetch('data/notes.json?v=1795908510725').then(r => r.json()),
+      fetch('data/categories.json?v=1795908510725').then(r => r.json()),
+      fetch('data/areas.json?v=1795908510725').then(r => r.json()),
+      fetch('data/daily-stats.json?v=1795908510725').then(r => r.json()).catch(() => ({})),
     ]);
     state.notes = notes;
     state.categories = categories;
@@ -467,8 +467,10 @@ function renderCard(note) {
     ? `<button class="expand-btn">${isExpanded ? '收起' : '查看全文'} ${isExpanded ? '↑' : '↓'}</button>`
     : '';
 
-  // 修 content 里可能有的 img src + 搜索高亮
-  const bodyHtml = safeHighlightSearch(fixNoteLinksInHtml(fixImgSrcInHtml(note.content || '')));
+  // 修 content 里可能有的 img src / PDF 路径 + 搜索高亮
+  const bodyHtml = safeHighlightSearch(
+    fixNoteLinksInHtml(fixPdfSrcInHtml(fixImgSrcInHtml(note.content || '')))
+  );
 
   // 图片网格（images 字段）
   const imagesHtml = note.images && note.images.length > 0
@@ -558,7 +560,7 @@ function renderDetailPage(noteId) {
           <div class="dp-badges">${catBadge}${impBadge}</div>
           ${tagsHtml}
         </header>
-        <div class="dp-body note-md">${safeHighlightSearch(fixNoteLinksInHtml(fixImgSrcInHtml(note.content || '')))}</div>
+        <div class="dp-body note-md">${safeHighlightSearch(fixNoteLinksInHtml(fixPdfSrcInHtml(fixImgSrcInHtml(note.content || ''))))}</div>
         ${imagesHtml}
       </article>
     </main>
@@ -925,6 +927,18 @@ function fixImgSrcInHtml(html) {
   });
 }
 
+// 修正 PDF 卡片：/uploads/xxx.pdf → assets/uploads/xxx.pdf；
+// href 指向 Next 路由，静态站统一交给 openPdfViewer 接管，先降级成无跳转。
+function fixPdfSrcInHtml(html) {
+  if (!html) return '';
+  return html
+    .replace(/(data-pdf-src=["'])([^"']+)(["'])/gi, (m, prefix, src, suffix) => {
+      if (src.startsWith('data:') || src.startsWith('http')) return m;
+      return prefix + resolveUploadPath(src) + suffix;
+    })
+    .replace(/href=["']\/pdf\?[^"']*["']/gi, 'href="javascript:void(0)"');
+}
+
 // 修正笔记内链接：Next.js 路由 /note/[id] → 静态站 openDetail(noteId)
 // 同时移除 target="_blank"（否则浏览器会新开 about:blank 空页）
 function fixNoteLinksInHtml(html) {
@@ -1141,6 +1155,123 @@ function openLightboxGallery(urls, startIdx) {
   }, { passive: false });
 }
 window.openLightboxGallery = openLightboxGallery;
+
+// ===== PDF 阅读器（静态站复用 Next 同一套 PDF.js viewer）=====
+let pdfViewerModulePromise = null;
+
+function ensurePdfViewerElement() {
+  if (window.customElements && customElements.get('pdfjs-viewer-element')) {
+    return Promise.resolve();
+  }
+  if (!pdfViewerModulePromise) {
+    const src = new URL('vendor/pdfjs-viewer/pdfjs-viewer-element.js?v=1', document.baseURI).href;
+    pdfViewerModulePromise = import(src).then(() => customElements.whenDefined('pdfjs-viewer-element'));
+  }
+  return pdfViewerModulePromise;
+}
+
+function openPdfViewer(url, title) {
+  ensurePdfViewerElement()
+    .then(() => {
+      document.getElementById('pdfViewerOverlay')?.remove();
+
+      const overlay = document.createElement('div');
+      overlay.id = 'pdfViewerOverlay';
+      overlay.className = 'pdf-viewer-overlay';
+      overlay.innerHTML = `
+        <div class="pdf-viewer-bar">
+          <button type="button" class="pdf-viewer-back" title="返回">← 返回</button>
+          <div class="pdf-viewer-title"></div>
+          <div class="pdf-viewer-actions">
+            <button type="button" class="pdf-viewer-theme" title="切换暗色"></button>
+            <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">原文件</a>
+            <a href="${escapeHtml(url)}" download>下载</a>
+          </div>
+        </div>
+        <div class="pdf-viewer-host"></div>
+      `;
+      document.body.appendChild(overlay);
+      overlay.querySelector('.pdf-viewer-title').textContent = title || 'PDF 文档';
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+
+      const host = overlay.querySelector('.pdf-viewer-host');
+      const viewer = document.createElement('pdfjs-viewer-element');
+      const dark = document.documentElement.classList.contains('dark');
+      viewer.setAttribute('src', url);
+      viewer.setAttribute('pagemode', window.innerWidth <= 640 ? 'none' : 'thumbs');
+      viewer.setAttribute('assets-base', new URL('vendor/pdfjs-viewer/', document.baseURI).href);
+      viewer.setAttribute('viewer-css-theme', dark ? 'DARK' : 'LIGHT');
+      viewer.setAttribute('iframe-title', `${title || 'PDF'} 阅读器`);
+      viewer.style.width = '100%';
+      viewer.style.height = '100%';
+      viewer.style.display = 'block';
+      host.appendChild(viewer);
+
+      const viewerStyles = `
+        #editorModeButtons,
+        #editorCommentButton,
+        #editorSignatureButton,
+        #editorHighlightShowAll {
+          display: none !important;
+        }
+        html.xb-pdf-dark #viewer .page { background: #1b1b1b !important; }
+        html.xb-pdf-dark #viewer .page .canvasWrapper {
+          filter: invert(0.9) hue-rotate(180deg);
+        }
+      `;
+
+      let isDark = dark;
+      const themeBtn = overlay.querySelector('.pdf-viewer-theme');
+      themeBtn.textContent = isDark ? '亮色' : '暗色';
+      const syncTheme = () => {
+        viewer.setAttribute('viewer-css-theme', isDark ? 'DARK' : 'LIGHT');
+        const doc = viewer.iframe?.contentDocument;
+        if (doc?.documentElement) {
+          doc.documentElement.classList.toggle('xb-pdf-dark', isDark);
+        }
+        themeBtn.textContent = isDark ? '亮色' : '暗色';
+      };
+      themeBtn.addEventListener('click', () => {
+        isDark = !isDark;
+        syncTheme();
+      });
+
+      viewer.initPromise
+        ?.then(() => {
+          viewer.injectViewerStyles?.(viewerStyles);
+          syncTheme();
+        })
+        .catch(() => {
+          host.innerHTML = `<div class="pdf-viewer-error">PDF 阅读器加载失败，请使用“原文件”打开。</div>`;
+        });
+
+      const close = () => {
+        overlay.remove();
+        document.body.style.overflow = prevOverflow;
+        document.removeEventListener('keydown', onKey);
+      };
+      const onKey = (e) => { if (e.key === 'Escape') close(); };
+      overlay.querySelector('.pdf-viewer-back').addEventListener('click', close);
+      document.addEventListener('keydown', onKey);
+    })
+    .catch((err) => {
+      console.error('PDF viewer 加载失败:', err);
+      alert('PDF 阅读器加载失败，请刷新页面或打开原文件。');
+    });
+}
+
+// 卡片点击统一在 capture 阶段拦截，列表页和详情页共用
+document.addEventListener('click', (e) => {
+  const card = e.target.closest('.pdf-embed-card[data-pdf-src]');
+  if (!card) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+  openPdfViewer(card.dataset.pdfSrc, card.dataset.pdfTitle || 'PDF 文档');
+}, true);
+
+window.openPdfViewer = openPdfViewer;
 
 function escapeHtml(str) {
   if (!str) return '';
