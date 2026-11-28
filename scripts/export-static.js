@@ -11,6 +11,7 @@
 const { PrismaClient } = require('@prisma/client');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const prisma = new PrismaClient();
 
@@ -63,6 +64,15 @@ function copyDirIncremental(src, dest) {
 
 async function main() {
   console.log('🚀 开始导出静态站数据...\n');
+
+  // 0. 同步 PDF.js viewer 资源（Next public 与静态站 vendor）
+  try {
+    execFileSync(process.execPath, [path.join(__dirname, 'sync-pdfjs-viewer.js')], {
+      stdio: 'inherit',
+    });
+  } catch (e) {
+    console.warn('⚠️ PDF.js viewer 资源同步失败，请手动执行 npm run pdfjs:assets');
+  }
 
   // 1. 查所有数据（带关联）
   console.log('📖 查询数据库...');
@@ -201,10 +211,36 @@ function normalizeNoteContent(html) {
   console.log(`  ✅ daily-stats.json  (${Object.keys(stats).length} 天)`);
   console.log(`  ✅ export-meta.json`);
 
-  // 7. 复制图片（增量）
-  console.log('\n🖼️  复制 uploads 图片...');
+  // 7. 复制附件（图片 + PDF，增量）
+  console.log('\n🖼️  复制 uploads 附件（图片/PDF）...');
   const { copied, skipped } = copyDirIncremental(PUBLIC_UPLOADS, ASSETS_OUT);
-  console.log(`  ✅ 新增/更新 ${copied} 张，跳过 ${skipped} 张（已存在且未变）`);
+  console.log(`  ✅ 新增/更新 ${copied} 个，跳过 ${skipped} 个（已存在且未变）`);
+
+  // PDF 体积预检：GitHub 单文件 100MB 拒绝、50MB 警告
+  let pdfCount = 0;
+  let pdfBytes = 0;
+  (function scanPdf(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) scanPdf(p);
+      else if (e.isFile() && /\.pdf$/i.test(e.name)) {
+        const size = fs.statSync(p).size;
+        pdfCount++;
+        pdfBytes += size;
+        if (size > 100 * 1024 * 1024) {
+          console.warn(`  ❌ ${path.relative(ROOT, p)} 超过 100MB，GitHub 会拒绝该文件`);
+        } else if (size > 50 * 1024 * 1024) {
+          console.warn(`  ⚠️ ${path.relative(ROOT, p)} 超过 50MB，推送 GitHub 会警告`);
+        }
+      }
+    }
+  })(ASSETS_OUT);
+  if (pdfCount > 0) {
+    console.log(
+      `  📄 PDF ${pdfCount} 个，共 ${(pdfBytes / 1024 / 1024).toFixed(2)}MB`
+    );
+  }
 
   // 7b. 复制分类图标
   const PUBLIC_ICONS = path.join(ROOT, 'public', 'icons');
